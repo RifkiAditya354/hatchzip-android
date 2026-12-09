@@ -28,6 +28,16 @@ jobs:
         with:
           repository: xevrion/hatchzip
           persist-credentials: false
+      - name: Let Android shared storage skip the archive lock
+        run: |
+          python3 - <<'PY'
+          p = "crates/core/src/platform/android.rs"
+          s = open(p).read()
+          old = "        Some(libc::EWOULDBLOCK) => Err(io::ErrorKind::WouldBlock.into()),\n"
+          new = old + "        // Shared storage (FUSE) has no file locking, so there is nothing to hold.\n        Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => Ok(file),\n"
+          assert s.count(old) == 1, "android.rs changed upstream, patch needs updating"
+          open(p, "w").write(s.replace(old, new))
+          PY
       - name: Build arm64-v8a and x86_64
         run: |
           api=30
