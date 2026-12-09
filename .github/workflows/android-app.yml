@@ -1,9 +1,9 @@
 name: android-app
 
-# Step 2 of the Android port: the smallest possible Slint app, packaged as an
-# APK for your phone. Nothing from HatchZip is in it yet. It proves that Slint
-# builds for Android here, that the APK installs, and that a touch works.
-# It is also started on an emulator, which leaves a screenshot to look at.
+# Step 3 of the Android port: the real HatchZip window on your phone. The
+# screens come straight from upstream's crates/gui/ui files, fetched fresh on
+# each run. Nothing behind them is connected yet, so buttons do nothing except
+# "Open archive", which says what comes next.
 on:
   workflow_dispatch:
   push:
@@ -24,6 +24,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xevrion/hatchzip
+          path: upstream
+          persist-credentials: false
+      - name: Let the window shrink to a phone
+        run: |
+          # The desktop window refuses to be narrower than 640 px.
+          f=upstream/crates/gui/ui/main-window.slint
+          sed -i 's/min-width: 640px;/min-width: 0px;/; s/min-height: 440px;/min-height: 0px;/' "$f"
+          grep -n "min-width: 0px\|min-height: 0px" "$f"
       - name: Write the app
         run: |
           mkdir -p app/src
@@ -46,6 +57,9 @@ jobs:
           [dependencies]
           slint = { version = "~1.18.1", features = ["backend-android-activity-06"] }
 
+          [build-dependencies]
+          slint-build = "~1.18.1"
+
           [package.metadata.android]
           package = "dev.hatchzip.port"
           apk_name = "HatchZip"
@@ -59,39 +73,28 @@ jobs:
           label = "HatchZip"
           EOF
           sed -i "s/SDKVER/$sdk/" app/Cargo.toml
-          cat > app/src/lib.rs <<'EOF'
-          slint::slint! {
-              import { Button } from "std-widgets.slint";
-
-              export component MainWindow inherits Window {
-                  in-out property <int> taps: 0;
-                  VerticalLayout {
-                      alignment: center;
-                      spacing: 16px;
-                      padding: 24px;
-                      Text {
-                          text: "HatchZip on Android";
-                          font-size: 28px;
-                          horizontal-alignment: center;
-                      }
-                      Text {
-                          text: "Taps: " + taps;
-                          font-size: 20px;
-                          horizontal-alignment: center;
-                      }
-                      Button {
-                          text: "Tap me";
-                          clicked => { taps += 1; }
-                      }
-                  }
-              }
+          cat > app/build.rs <<'EOF'
+          fn main() {
+              let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+              slint_build::compile_with_config("../upstream/crates/gui/ui/app.slint", config)
+                  .expect("compiling the HatchZip UI");
           }
+          EOF
+          cat > app/src/lib.rs <<'EOF'
+          slint::include_modules!();
 
           #[cfg(target_os = "android")]
           #[unsafe(no_mangle)]
           fn android_main(app: slint::android::AndroidApp) {
               slint::android::init(app).unwrap();
-              MainWindow::new().unwrap().run().unwrap();
+              let window = MainWindow::new().unwrap();
+              let weak = window.as_weak();
+              window.on_open_archive(move || {
+                  if let Some(w) = weak.upgrade() {
+                      w.set_notice("The file picker is the next step".into());
+                  }
+              });
+              window.run().unwrap();
           }
           EOF
           cat app/Cargo.toml
