@@ -1,0 +1,175 @@
+name: android-app
+
+# Step 2 of the Android port: the smallest possible Slint app, packaged as an
+# APK for your phone. Nothing from HatchZip is in it yet. It proves that Slint
+# builds for Android here, that the APK installs, and that a touch works.
+# It is also started on an emulator, which leaves a screenshot to look at.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-app.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-app
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: build the APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Write the app
+        run: |
+          mkdir -p app/src
+          # Target SDK 34 if this runner has it, else the newest it has.
+          if [ -d "$ANDROID_HOME/platforms/android-34" ]; then
+            sdk=34
+          else
+            sdk=$(ls "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sed 's/android-//' | sort -n | tail -n 1)
+          fi
+          echo "target SDK: $sdk"
+          cat > app/Cargo.toml <<'EOF'
+          [package]
+          name = "hatchzip_android"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          slint = { version = "~1.18.1", features = ["backend-android-activity-06"] }
+
+          [package.metadata.android]
+          package = "dev.hatchzip.port"
+          apk_name = "HatchZip"
+          build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+
+          [package.metadata.android.sdk]
+          min_sdk_version = 26
+          target_sdk_version = SDKVER
+
+          [package.metadata.android.application]
+          label = "HatchZip"
+          EOF
+          sed -i "s/SDKVER/$sdk/" app/Cargo.toml
+          cat > app/src/lib.rs <<'EOF'
+          slint::slint! {
+              import { Button } from "std-widgets.slint";
+
+              export component MainWindow inherits Window {
+                  in-out property <int> taps: 0;
+                  VerticalLayout {
+                      alignment: center;
+                      spacing: 16px;
+                      padding: 24px;
+                      Text {
+                          text: "HatchZip on Android";
+                          font-size: 28px;
+                          horizontal-alignment: center;
+                      }
+                      Text {
+                          text: "Taps: " + taps;
+                          font-size: 20px;
+                          horizontal-alignment: center;
+                      }
+                      Button {
+                          text: "Tap me";
+                          clicked => { taps += 1; }
+                      }
+                  }
+              }
+          }
+
+          #[cfg(target_os = "android")]
+          #[unsafe(no_mangle)]
+          fn android_main(app: slint::android::AndroidApp) {
+              slint::android::init(app).unwrap();
+              MainWindow::new().unwrap().run().unwrap();
+          }
+          EOF
+          cat app/Cargo.toml
+      - name: Rust and cargo-apk
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-apk --locked
+      - name: Make a signing key
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.keystore" \
+            -storepass android -keypass android -alias hatchzip \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=hatchzip-android-ci"
+      - name: Build the APK
+        working-directory: app
+        env:
+          SLINT_STYLE: fluent
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+          CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/ci.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: android
+        run: |
+          cargo apk build --release --lib
+          ls -l target/release/apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hatchzip-android-apk
+          path: app/target/release/apk/HatchZip.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  emulator:
+    name: start it on Android 11
+    needs: apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hatchzip-android-apk
+          path: out
+      - name: Write the smoke test
+        run: |
+          cat > smoke.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          pkg=dev.hatchzip.port
+          adb install out/HatchZip.apk || { echo "FAIL: the APK did not install"; exit 1; }
+          adb logcat -c
+          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1
+          sleep 20
+          adb logcat -d > logcat.txt
+          adb exec-out screencap -p > screen.png
+          if adb shell pidof "$pkg" > /dev/null; then
+              echo "PASS: the app is running"
+          else
+              echo "FAIL: the app is not running"
+              grep -E "AndroidRuntime|FATAL|couldn't find|dlopen|panicked|slint" logcat.txt | tail -40
+              exit 1
+          fi
+          EOF
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          script: bash smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: emulator-screenshot
+          path: |
+            screen.png
+            logcat.txt
+          if-no-files-found: ignore
+          retention-days: 14
