@@ -1,0 +1,172 @@
+name: android-cli
+
+# Builds xevrion/hatchzip's command line for Android and runs it on an
+# emulator against an archive it makes itself. Everything lives in this one
+# file: the upstream source is fetched fresh on each run, so this repository
+# stays tiny and carries none of upstream's own workflows.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-cli.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-cli
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build hatchzip for Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xevrion/hatchzip
+          persist-credentials: false
+      - name: Build arm64-v8a and x86_64
+        run: |
+          api=30
+          host=$(ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" | head -n 1)
+          llvm="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host/bin"
+          for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
+            target=${pair%%:*}
+            abi=${pair##*:}
+            cc="$llvm/$target$api-clang"
+            rustup target add "$target"
+            upper=$(echo "$target" | tr 'a-z-' 'A-Z_')
+            lower=$(echo "$target" | tr '-' '_')
+            # debug-assertions makes HATCHZIP_STATE_DIR work, which the test
+            # needs until the app can say where the resume record goes.
+            env "CARGO_TARGET_${upper}_LINKER=$cc" \
+                "CC_${lower}=$cc" \
+                "AR_${lower}=$llvm/llvm-ar" \
+                RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C debug-assertions=on" \
+                cargo build --release --locked -p hatchzip --target "$target"
+            mkdir -p "out/$abi"
+            cp "target/$target/release/hatchzip" "out/$abi/hatchzip"
+          done
+          find out -type f -exec ls -l {} +
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hatchzip-android-cli
+          path: out
+          if-no-files-found: error
+          retention-days: 30
+
+  emulator:
+    name: emulator (Android 11)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hatchzip-android-cli
+          path: out
+      - name: Write the test script
+        run: |
+          cat > test.sh <<'TESTSH'
+          #!/usr/bin/env bash
+          # Runs the Android build of hatchzip on a phone over adb and checks the
+          # result byte for byte. It makes its own throwaway archive, so nothing of
+          # yours is ever extracted: `extract` deletes the archive it works on.
+          set -euo pipefail
+
+          here=$(cd "$(dirname "$0")" && pwd)
+          dir=/data/local/tmp/hatchzip-check
+          size_mb=64
+          abi=arm64-v8a
+          while [ $# -gt 0 ]; do
+              case "$1" in
+                  --dir) dir=$2; shift 2 ;;
+                  --size-mb) size_mb=$2; shift 2 ;;
+                  --abi) abi=$2; shift 2 ;;
+                  *) echo "Unknown option $1" >&2; exit 1 ;;
+              esac
+          done
+
+          exe="$here/out/$abi/hatchzip"
+          [ -f "$exe" ] || { echo "Missing $exe" >&2; exit 1; }
+          adb get-state >/dev/null || { echo "No phone found by adb" >&2; exit 1; }
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+
+          echo "== Making a test archive of about $size_mb MB"
+          python3 - "$work" "$size_mb" <<'PY'
+          import hashlib, os, sys, zipfile
+          work, size_mb = sys.argv[1], int(sys.argv[2])
+          files = 8
+          each = size_mb * 1024 * 1024 // files
+          manifest = []
+          with zipfile.ZipFile(os.path.join(work, "test.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+              for i in range(files):
+                  # Half incompressible, half very compressible, so both paths run.
+                  if i % 2 == 0:
+                      data = os.urandom(each)
+                  else:
+                      data = (b"hatchzip in place extraction %d\n" % i) * (each // 32)
+                  name = f"dir{i % 3}/file{i}.bin"
+                  z.writestr(name, data)
+                  manifest.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+          open(os.path.join(work, "manifest.txt"), "w").write("\n".join(manifest) + "\n")
+          PY
+          ls -l "$work/test.zip"
+
+          echo "== Pushing to $dir"
+          adb shell "rm -rf '$dir' /data/local/tmp/hatchzip-state && mkdir -p '$dir' /data/local/tmp/hatchzip-state"
+          adb push "$exe" /data/local/tmp/hatchzip >/dev/null
+          adb shell "chmod 755 /data/local/tmp/hatchzip"
+          adb push "$work/test.zip" "$dir/test.zip" >/dev/null
+          hz="HATCHZIP_STATE_DIR=/data/local/tmp/hatchzip-state /data/local/tmp/hatchzip"
+
+          echo "== Free space on the phone here"
+          adb shell "df -k '$dir'"
+
+          echo "== check (space plan, nothing modified)"
+          adb shell "cd '$dir' && $hz check test.zip -o out"
+
+          echo "== extract in place"
+          set +e
+          adb shell "cd '$dir' && $hz extract -y test.zip -o out"
+          code=$?
+          set -e
+          echo "exit code: $code"
+          [ "$code" -eq 0 ] || { echo "FAIL: extract did not succeed"; exit 1; }
+
+          echo "== What is left of the archive"
+          adb shell "ls -l '$dir'"
+
+          echo "== Comparing every file byte for byte (SHA-256)"
+          adb shell "cd '$dir/out' && find . -type f -exec sha256sum {} +" \
+              | tr -d '\r' | sed 's#  \./#  #' | sort >"$work/got.txt"
+          sort "$work/manifest.txt" >"$work/want.txt"
+          if diff "$work/want.txt" "$work/got.txt"; then
+              echo "PASS: all files match"
+          else
+              echo "FAIL: the lines above differ (< expected, > on the phone)"
+              exit 1
+          fi
+
+          echo "== Cleaning up"
+          adb shell "rm -rf '$dir'"
+          TESTSH
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          script: |
+            chmod +x out/x86_64/hatchzip
+            bash test.sh --abi x86_64
+            bash test.sh --abi x86_64 --dir /sdcard/Download/hatchzip-check
